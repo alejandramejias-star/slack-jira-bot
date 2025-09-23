@@ -3,6 +3,7 @@ import express from "express";
 import bodyParser from "body-parser";
 import OpenAI from "openai";
 import fetch from "node-fetch";
+import FormData from "form-data";
 
 const app = express();
 app.use(bodyParser.urlencoded({ extended: true }));
@@ -15,6 +16,7 @@ const JIRA_EMAIL = process.env.JIRA_EMAIL;
 const JIRA_API_TOKEN = process.env.JIRA_API_TOKEN;
 const JIRA_PROJECT_KEY = process.env.JIRA_PROJECT_KEY;
 const SLACK_BOT_USER_ID = process.env.SLACK_BOT_USER_ID;
+const SLACK_BOT_TOKEN = process.env.SLACK_BOT_TOKEN;
 
 // --- Helpers ---
 function yaEstaFormateado(texto) {
@@ -156,17 +158,39 @@ async function subirAdjuntos(issueId, files) {
   const auth = Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString("base64");
 
   for (const file of files) {
-    const res = await fetch(`${JIRA_URL}/rest/api/3/issue/${issueId}/attachments`, {
-      method: "POST",
-      headers: {
-        Authorization: `Basic ${auth}`,
-        "X-Atlassian-Token": "no-check",
-      },
-      body: file, // ⚠️ aquí hay que pasar el stream real del archivo
-    });
+    try {
+      // 1. Descargar archivo desde Slack
+      const slackRes = await fetch(file.url_private, {
+        headers: { Authorization: `Bearer ${SLACK_BOT_TOKEN}` }
+      });
 
-    if (!res.ok) {
-      console.error("Error subiendo adjunto:", await res.text());
+      if (!slackRes.ok) {
+        console.error("No pude descargar el archivo desde Slack:", await slackRes.text());
+        continue;
+      }
+
+      const buffer = await slackRes.buffer();
+
+      // 2. Preparar form-data para Jira
+      const form = new FormData();
+      form.append("file", buffer, { filename: file.name });
+
+      // 3. Subir a Jira
+      const jiraRes = await fetch(`${JIRA_URL}/rest/api/3/issue/${issueId}/attachments`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${auth}`,
+          "X-Atlassian-Token": "no-check",
+          ...form.getHeaders()
+        },
+        body: form
+      });
+
+      if (!jiraRes.ok) {
+        console.error("Error subiendo adjunto a Jira:", await jiraRes.text());
+      }
+    } catch (err) {
+      console.error("Error procesando adjunto:", err.message);
     }
   }
 }
@@ -188,41 +212,32 @@ app.post("/slack/jira-bug", async (req, res) => {
 
 // --- Event Subscriptions (para @jirabot) ---
 app.post("/slack/events", async (req, res) => {
-  const body = req.body;
+  const { type, challenge, event } = req.body;
 
-  if (body.type === "url_verification") {
-    return res.send({ challenge: body.challenge });
+  if (type === "url_verification") {
+    return res.send({ challenge });
   }
 
-  if (body.event) {
-    const event = body.event;
-
-    if (event.user === SLACK_BOT_USER_ID) {
-      return res.status(200).send();
-    }
-
-    if (event.type === "app_mention" && event.text) {
+  if (type === "event_callback") {
+    if (event.type === "app_mention" && event.user !== SLACK_BOT_USER_ID) {
       try {
         const prompt = event.text.replace(/<@[^>]+>/, "").trim();
+
         const ticket = await generarTicket(prompt);
         const jiraResponse = await crearTicket(ticket);
 
-        // si vienen archivos, adjuntarlos
         if (event.files && event.files.length > 0) {
           await subirAdjuntos(jiraResponse.id, event.files);
         }
 
-        res.send(`✅ Ticket creado en Jira: ${jiraResponse.key}`);
+        console.log(`✅ Ticket creado: ${jiraResponse.key}`);
       } catch (err) {
-        console.error("Error procesando evento de Slack:", err.message);
-        res.status(200).send("❌ Error: " + err.message);
+        console.error("Error procesando evento:", err.message);
       }
-    } else {
-      res.status(200).send();
     }
-  } else {
-    res.status(200).send();
   }
+
+  res.sendStatus(200);
 });
 
 // --- Levantar servidor ---
