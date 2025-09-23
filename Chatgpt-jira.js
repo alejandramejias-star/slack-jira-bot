@@ -5,6 +5,9 @@ import OpenAI from "openai";
 import fetch from "node-fetch";
 
 const app = express();
+
+// Necesario para Slack Events (JSON) y slash commands (urlencoded)
+app.use(express.json());
 app.use(bodyParser.urlencoded({ extended: true }));
 
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
@@ -20,7 +23,6 @@ function yaEstaFormateado(texto) {
   return patrones.some(p => p.test(texto));
 }
 
-// Parsear la descripción a formato Atlassian (ADF)
 function parsearDescripcionADF(texto) {
   const lineas = texto.split("\n").map(l => l.trim()).filter(Boolean);
 
@@ -61,7 +63,6 @@ async function generarTicket(prompt) {
   if (yaEstaFormateado(prompt)) {
     const lineas = prompt.split("\n").map(l => l.trim()).filter(Boolean);
 
-    // Buscar la primera línea con corchetes como título
     let summaryLinea = lineas.find(l => l.includes("[") && l.includes("]"));
     let summary = summaryLinea ? summaryLinea : lineas[0];
 
@@ -107,7 +108,7 @@ async function crearTicket(ticket) {
     fields: {
       project: { key: JIRA_PROJECT_KEY },
       summary: ticket.summary,
-      description: parsearDescripcionADF(ticket.description), // 👈 usamos ADF
+      description: parsearDescripcionADF(ticket.description),
       issuetype: { name: ticket.issuetype },
     },
   };
@@ -128,7 +129,31 @@ async function crearTicket(ticket) {
   return res.json();
 }
 
-// --- Endpoint para Slack ---
+// --- Slack Events (para validar URL y escuchar mensajes @bot) ---
+app.post("/slack/events", (req, res) => {
+  if (req.body.type === "url_verification") {
+    // 👈 Slack valida la URL
+    return res.json({ challenge: req.body.challenge });
+  }
+
+  // Confirmar recepción del evento
+  res.sendStatus(200);
+
+  const event = req.body.event;
+  if (event && event.type === "message" && event.text.includes("<@")) {
+    (async () => {
+      try {
+        const ticket = await generarTicket(event.text);
+        const jiraResponse = await crearTicket(ticket);
+        console.log(`Ticket creado vía @bot: ${jiraResponse.key}`);
+      } catch (err) {
+        console.error("Error procesando mensaje con @:", err.message);
+      }
+    })();
+  }
+});
+
+// --- Slack Slash Command (/jira-bug) ---
 app.post("/slack/jira-bug", async (req, res) => {
   const prompt = req.body.text;
 
@@ -139,13 +164,11 @@ app.post("/slack/jira-bug", async (req, res) => {
     res.send(`✅ Ticket creado en Jira: ${jiraResponse.key}`);
   } catch (err) {
     console.error("Error al crear ticket en Jira:", err.message);
-
-    // ⚠️ Slack no acepta 500 → devolvemos siempre 200
     res.status(200).send("❌ Error al crear el ticket: " + err.message);
   }
 });
 
-// --- Levantar servidor ---
+// --- Servidor ---
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`Servidor escuchando en puerto ${PORT}`);
