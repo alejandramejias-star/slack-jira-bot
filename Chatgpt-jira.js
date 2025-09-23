@@ -3,10 +3,11 @@ import express from "express";
 import bodyParser from "body-parser";
 import OpenAI from "openai";
 import fetch from "node-fetch";
+import FormData from "form-data";
 
 const app = express();
 app.use(bodyParser.urlencoded({ extended: true }));
-app.use(bodyParser.json()); // 👈 necesario para Slack Events
+app.use(bodyParser.json());
 
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
@@ -14,6 +15,7 @@ const JIRA_URL = process.env.JIRA_URL;
 const JIRA_EMAIL = process.env.JIRA_EMAIL;
 const JIRA_API_TOKEN = process.env.JIRA_API_TOKEN;
 const JIRA_PROJECT_KEY = process.env.JIRA_PROJECT_KEY;
+const SLACK_BOT_TOKEN = process.env.SLACK_BOT_TOKEN;
 
 // --- Helpers ---
 function yaEstaFormateado(texto) {
@@ -21,17 +23,14 @@ function yaEstaFormateado(texto) {
   return patrones.some(p => p.test(texto));
 }
 
-// Parsear la descripción a formato Atlassian (ADF)
+// Parsear descripción a formato Atlassian (ADF)
 function parsearDescripcionADF(texto) {
   const lineas = texto.split("\n").map(l => l.trim()).filter(Boolean);
 
   const adfContent = [];
 
   for (let linea of lineas) {
-    if (
-      /^##/.test(linea) ||
-      /^(Resumen|Descripción|Pasos|Resultado|Adjuntos)/i.test(linea)
-    ) {
+    if (/^##/.test(linea) || /^(Resumen|Descripción|Pasos|Resultado|Adjuntos)/i.test(linea)) {
       adfContent.push({
         type: "paragraph",
         content: [
@@ -50,18 +49,13 @@ function parsearDescripcionADF(texto) {
     }
   }
 
-  return {
-    type: "doc",
-    version: 1,
-    content: adfContent,
-  };
+  return { type: "doc", version: 1, content: adfContent };
 }
 
 // --- Generar ticket ---
 async function generarTicket(prompt) {
   if (yaEstaFormateado(prompt)) {
     const lineas = prompt.split("\n").map(l => l.trim()).filter(Boolean);
-
     let summaryLinea = lineas.find(l => l.includes("[") && l.includes("]"));
     let summary = summaryLinea ? summaryLinea : lineas[0];
 
@@ -71,11 +65,7 @@ async function generarTicket(prompt) {
 
     let description = lineas.filter(l => l !== summaryLinea).join("\n");
 
-    return {
-      summary,
-      description,
-      issuetype: "Bug",
-    };
+    return { summary, description, issuetype: "Bug" };
   } else {
     const response = await openai.chat.completions.create({
       model: "gpt-4.1-mini",
@@ -98,7 +88,7 @@ async function generarTicket(prompt) {
   }
 }
 
-// --- Crear en Jira ---
+// --- Crear ticket en Jira ---
 async function crearTicket(ticket) {
   const url = `${JIRA_URL}/rest/api/3/issue`;
   const auth = Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString("base64");
@@ -125,10 +115,40 @@ async function crearTicket(ticket) {
     throw new Error(await res.text());
   }
 
-  return res.json();
+  return res.json(); // Devuelve { id, key, ... }
 }
 
-// --- Slash Command ---
+// --- Adjuntar archivos en Jira ---
+async function adjuntarArchivos(issueKey, files) {
+  const auth = Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString("base64");
+
+  for (let file of files) {
+    const slackFile = await fetch(file.url_private, {
+      headers: { Authorization: `Bearer ${SLACK_BOT_TOKEN}` },
+    });
+
+    const buffer = await slackFile.arrayBuffer();
+    const form = new FormData();
+    form.append("file", Buffer.from(buffer), { filename: file.name });
+
+    const res = await fetch(`${JIRA_URL}/rest/api/3/issue/${issueKey}/attachments`, {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${auth}`,
+        "X-Atlassian-Token": "no-check",
+      },
+      body: form,
+    });
+
+    if (!res.ok) {
+      console.error("Error al adjuntar archivo en Jira:", await res.text());
+    } else {
+      console.log(`✅ Archivo adjuntado en Jira: ${file.name}`);
+    }
+  }
+}
+
+// --- Endpoint para slash command ---
 app.post("/slack/jira-bug", async (req, res) => {
   const prompt = req.body.text;
 
@@ -143,29 +163,34 @@ app.post("/slack/jira-bug", async (req, res) => {
   }
 });
 
-// --- Slack Events ---
+// --- Endpoint para eventos de Slack (para menciones y archivos) ---
 app.post("/slack/events", async (req, res) => {
-  const { type, challenge, event } = req.body;
+  const body = req.body;
 
-  // Requerido por Slack para validar el endpoint
-  if (type === "url_verification") {
-    return res.send({ challenge });
+  // ⚠️ Responder challenge de Slack
+  if (body.type === "url_verification") {
+    return res.send({ challenge: body.challenge });
   }
 
-  // Confirmar recepción rápido
-  res.sendStatus(200);
+  // Confirmar recepción (Slack exige 200 rápido)
+  res.status(200).send();
 
   try {
-    if (event && event.type === "app_mention") {
-      const prompt = event.text.replace(/<@[^>]+>/, "").trim();
+    if (body.event && body.event.type === "app_mention") {
+      const text = body.event.text.replace(/<@[^>]+>/, "").trim();
+      const files = body.event.files || [];
 
-      const ticket = await generarTicket(prompt);
+      const ticket = await generarTicket(text);
       const jiraResponse = await crearTicket(ticket);
 
-      console.log(`✅ Ticket creado desde @mention: ${jiraResponse.key}`);
+      if (files.length > 0) {
+        await adjuntarArchivos(jiraResponse.key, files);
+      }
+
+      console.log(`🎫 Ticket ${jiraResponse.key} creado con éxito.`);
     }
   } catch (err) {
-    console.error("Error en /slack/events:", err.message);
+    console.error("Error procesando evento Slack:", err.message);
   }
 });
 
