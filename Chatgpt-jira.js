@@ -158,10 +158,14 @@ app.post("/slack/events", async (req, res) => {
     return;
   }
 
-  // 🚨 Filtrar que el mensaje mencione al bot y contenga "jira-bug"
-  if (!event?.text || !event.text.includes("jira-bug")) {
-    return;
-  }
+  // 🚨 Solo responder si es una mención al bot, no si vino de slash command
+if (
+  !event?.text ||
+  !event.text.includes("jira-bug") ||
+  !event.text.includes(`<@${process.env.SLACK_BOT_USER_ID}>`)
+) {
+  return;
+}
 
   try {
     const prompt = event.text;
