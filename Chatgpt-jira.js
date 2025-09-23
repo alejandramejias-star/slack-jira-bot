@@ -5,8 +5,8 @@ import OpenAI from "openai";
 import fetch from "node-fetch";
 
 const app = express();
+app.use(bodyParser.json()); // 👈 necesario para eventos Slack
 app.use(bodyParser.urlencoded({ extended: true }));
-app.use(bodyParser.json());
 
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
@@ -14,7 +14,6 @@ const JIRA_URL = process.env.JIRA_URL;
 const JIRA_EMAIL = process.env.JIRA_EMAIL;
 const JIRA_API_TOKEN = process.env.JIRA_API_TOKEN;
 const JIRA_PROJECT_KEY = process.env.JIRA_PROJECT_KEY;
-const SLACK_BOT_TOKEN = process.env.SLACK_BOT_TOKEN;
 
 // --- Helpers ---
 function yaEstaFormateado(texto) {
@@ -22,79 +21,83 @@ function yaEstaFormateado(texto) {
   return patrones.some(p => p.test(texto));
 }
 
+// Parsear la descripción a formato Atlassian (ADF)
 function parsearDescripcionADF(texto) {
   const lineas = texto.split("\n").map(l => l.trim()).filter(Boolean);
 
   const adfContent = [];
 
   for (let linea of lineas) {
-    if (/^##/.test(linea) || /^(Resumen|Descripción|Pasos|Resultado|Adjuntos)/i.test(linea)) {
+    if (
+      /^##/.test(linea) ||
+      /^(Resumen|Descripción|Pasos|Resultado|Adjuntos)/i.test(linea)
+    ) {
       adfContent.push({
         type: "paragraph",
-        content: [{ type: "text", text: linea.replace(/^##\s*/, ""), marks: [{ type: "strong" }] }]
+        content: [
+          {
+            type: "text",
+            text: linea.replace(/^##\s*/, ""),
+            marks: [{ type: "strong" }],
+          },
+        ],
       });
     } else {
-      adfContent.push({ type: "paragraph", content: [{ type: "text", text: linea }] });
+      adfContent.push({
+        type: "paragraph",
+        content: [{ type: "text", text: linea }],
+      });
     }
   }
 
-  return { type: "doc", version: 1, content: adfContent };
+  return {
+    type: "doc",
+    version: 1,
+    content: adfContent,
+  };
 }
 
-// --- Generar ticket con GPT ---
+// --- Generar ticket ---
 async function generarTicket(prompt) {
   if (yaEstaFormateado(prompt)) {
     const lineas = prompt.split("\n").map(l => l.trim()).filter(Boolean);
     let summaryLinea = lineas.find(l => l.includes("[") && l.includes("]"));
     let summary = summaryLinea ? summaryLinea : lineas[0];
-    if (summary.length > 255) summary = summary.slice(0, 252) + "...";
+
+    if (summary.length > 255) {
+      summary = summary.slice(0, 252) + "...";
+    }
 
     let description = lineas.filter(l => l !== summaryLinea).join("\n");
 
-    return { summary, description, issuetype: "Bug" };
+    return {
+      summary,
+      description,
+      issuetype: "Bug",
+    };
   } else {
     const response = await openai.chat.completions.create({
       model: "gpt-4.1-mini",
-      messages: [{
-        role: "user",
-        content: `
-@jira-bot
-
-## Resumen  
-[Producto | Pantalla/Módulo/Componente | Área] <descripción breve>
-
-## Descripción detallada  
-<explicación con contexto>
-
-## Pasos para reproducir el error  
-1. Paso uno  
-2. Paso dos  
-3. Paso tres  
-
-## Resultado actual vs. resultado esperado  
-**Comportamiento actual:** ...  
-**Comportamiento esperado:** ...
-
-## Adjuntos  
-Si hay imágenes o videos, indicá aquí.
-
-Texto a convertir: "${prompt}"
-`
-      }]
+      messages: [
+        {
+          role: "user",
+          content: `Convierte este texto en un ticket Jira en JSON válido:
+          {
+            "summary": "<resumen breve (máx 255 caracteres)>",
+            "description": "<descripción detallada con pasos>",
+            "issuetype": "Bug"
+          }
+          Texto: "${prompt}"`,
+        },
+      ],
+      response_format: { type: "json_object" },
     });
 
-    const formatted = response.choices[0].message.content;
-    let summaryMatch = formatted.match(/\[(.*?)\]/);
-    let summary = summaryMatch
-      ? summaryMatch[0] + " " + formatted.split("\n")[1].trim()
-      : "Ticket generado";
-    if (summary.length > 255) summary = summary.slice(0, 252) + "...";
-
-    return { summary, description: formatted, issuetype: "Bug" };
+    return JSON.parse(response.choices[0].message.content);
   }
 }
 
-// --- Crear ticket en Jira ---
+// --- Crear en Jira ---
 async function crearTicket(ticket) {
   const url = `${JIRA_URL}/rest/api/3/issue`;
   const auth = Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString("base64");
@@ -117,40 +120,17 @@ async function crearTicket(ticket) {
     body: JSON.stringify(body),
   });
 
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) {
+    throw new Error(await res.text());
+  }
+
   return res.json();
 }
 
-// --- Subir adjuntos a Jira ---
-async function subirAdjunto(issueKey, fileUrl, fileName) {
-  const auth = Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString("base64");
-
-  // Descargar el archivo desde Slack
-  const fileRes = await fetch(fileUrl, {
-    headers: { Authorization: `Bearer ${SLACK_BOT_TOKEN}` }
-  });
-
-  if (!fileRes.ok) throw new Error("No se pudo descargar el archivo desde Slack");
-
-  const buffer = await fileRes.arrayBuffer();
-
-  // Subir a Jira
-  const jiraRes = await fetch(`${JIRA_URL}/rest/api/3/issue/${issueKey}/attachments`, {
-    method: "POST",
-    headers: {
-      Authorization: `Basic ${auth}`,
-      "X-Atlassian-Token": "no-check",
-    },
-    body: buffer,
-  });
-
-  if (!jiraRes.ok) throw new Error(await jiraRes.text());
-  return jiraRes.json();
-}
-
-// --- Endpoint para slash command ---
+// --- Endpoint para Slash Command (/jira-bug) ---
 app.post("/slack/jira-bug", async (req, res) => {
   const prompt = req.body.text;
+
   try {
     const ticket = await generarTicket(prompt);
     const jiraResponse = await crearTicket(ticket);
@@ -161,36 +141,52 @@ app.post("/slack/jira-bug", async (req, res) => {
   }
 });
 
-// --- Endpoint para eventos de Slack (con archivos adjuntos) ---
+// --- Endpoint para Events API (menciones) ---
 app.post("/slack/events", async (req, res) => {
-  const event = req.body.event;
+  const { type, challenge, event } = req.body;
 
-  // Slack challenge (verificación inicial)
-  if (req.body.type === "url_verification") {
-    return res.send(req.body.challenge);
+  // 🔹 Necesario para la verificación inicial de Slack
+  if (type === "url_verification") {
+    return res.send({ challenge });
   }
 
-  if (event && event.files && event.files.length > 0) {
-    try {
-      const prompt = event.text || "Ticket generado desde Slack con adjunto";
-      const ticket = await generarTicket(prompt);
-      const jiraResponse = await crearTicket(ticket);
+  // 🔹 Siempre respondemos 200 para que Slack no reintente
+  res.status(200).send();
 
-      for (let file of event.files) {
-        await subirAdjunto(jiraResponse.key, file.url_private, file.name);
-      }
+  // 🚨 Evitar loops: ignorar mensajes del bot
+  if (event?.bot_id || event?.subtype === "bot_message") {
+    return;
+  }
 
-      res.send("✅ Ticket con adjunto creado en Jira: " + jiraResponse.key);
-    } catch (err) {
-      console.error("Error procesando adjunto:", err.message);
-      res.status(200).send("❌ Error procesando adjunto: " + err.message);
-    }
-  } else {
-    res.send("⚠️ No se encontraron adjuntos en el mensaje");
+  // 🚨 Filtrar que el mensaje mencione al bot y contenga "jira-bug"
+  if (!event?.text || !event.text.includes("jira-bug")) {
+    return;
+  }
+
+  try {
+    const prompt = event.text;
+    const ticket = await generarTicket(prompt);
+    const jiraResponse = await crearTicket(ticket);
+
+    // Responder en Slack (sin loop porque filtramos bot_id arriba)
+    await fetch("https://slack.com/api/chat.postMessage", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${process.env.SLACK_BOT_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        channel: event.channel,
+        text: `✅ Ticket creado en Jira: ${jiraResponse.key}`,
+      }),
+    });
+  } catch (err) {
+    console.error("Error procesando evento Slack:", err);
   }
 });
 
-// --- Server ---
+// --- Levantar servidor ---
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Servidor escuchando en puerto ${PORT}`));
-
+app.listen(PORT, () => {
+  console.log(`Servidor escuchando en puerto ${PORT}`);
+});
