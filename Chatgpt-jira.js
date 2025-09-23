@@ -5,8 +5,8 @@ import OpenAI from "openai";
 import fetch from "node-fetch";
 
 const app = express();
-app.use(bodyParser.json()); // 👈 necesario para eventos Slack
 app.use(bodyParser.urlencoded({ extended: true }));
+app.use(bodyParser.json());
 
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
@@ -14,6 +14,7 @@ const JIRA_URL = process.env.JIRA_URL;
 const JIRA_EMAIL = process.env.JIRA_EMAIL;
 const JIRA_API_TOKEN = process.env.JIRA_API_TOKEN;
 const JIRA_PROJECT_KEY = process.env.JIRA_PROJECT_KEY;
+const SLACK_BOT_USER_ID = process.env.SLACK_BOT_USER_ID;
 
 // --- Helpers ---
 function yaEstaFormateado(texto) {
@@ -26,12 +27,8 @@ function parsearDescripcionADF(texto) {
   const lineas = texto.split("\n").map(l => l.trim()).filter(Boolean);
 
   const adfContent = [];
-
   for (let linea of lineas) {
-    if (
-      /^##/.test(linea) ||
-      /^(Resumen|Descripción|Pasos|Resultado|Adjuntos)/i.test(linea)
-    ) {
+    if (/^##/.test(linea) || /^(Resumen|Descripción|Pasos|Resultado|Adjuntos)/i.test(linea)) {
       adfContent.push({
         type: "paragraph",
         content: [
@@ -81,13 +78,40 @@ async function generarTicket(prompt) {
       messages: [
         {
           role: "user",
-          content: `Convierte este texto en un ticket Jira en JSON válido:
-          {
-            "summary": "<resumen breve (máx 255 caracteres)>",
-            "description": "<descripción detallada con pasos>",
-            "issuetype": "Bug"
-          }
-          Texto: "${prompt}"`,
+          content: `Eres un analista de control de calidad experto en seguimiento de errores y documentación de incidencias en Jira, con amplios conocimientos en redacción técnica en español argentino.
+
+Tu tarea es transformar descripciones imprecisas de errores (acompañadas o no de imágenes) en tickets de Jira completos, claros y estructurados, listos para que los equipos de desarrollo puedan clasificarlos y resolverlos sin ambigüedades.
+
+1. Resumen (título del error)
+Debe seguir el formato:
+[Producto | Pantalla/Módulo/Componente | Área] <descripción breve>
+
+Productos válidos:
+Pharma (equipo de Tecnología)
+Exty (equipo de IA)
+
+Ejemplos de títulos:
+[Pharma | Alert banner | Frontend] El banner de alerta no se oculta automáticamente
+[Exty | Admin | Sidebar | Frontend] Al colapsar el sidebar, los íconos no se alinean correctamente
+
+2. Descripción detallada
+Explica qué ocurre, cómo se detectó y por qué es relevante.
+Agrega contexto: si afecta un flujo crítico, experiencia de usuario, performance, etc.
+
+3. Pasos para reproducir el error
+Secuencia lógica y numerada.
+
+4. Resultado actual vs. resultado esperado
+
+5. Adjuntos
+Capturas de pantalla, videos o referencias a imágenes provistas.
+
+6. Estilo
+Redacción clara, profesional y en español argentino.
+Terminología consistente con las convenciones de Jira.
+
+Texto a transformar:
+"${prompt}"`,
         },
       ],
       response_format: { type: "json_object" },
@@ -127,13 +151,34 @@ async function crearTicket(ticket) {
   return res.json();
 }
 
-// --- Endpoint para Slash Command (/jira-bug) ---
+// --- Subir adjuntos a Jira ---
+async function subirAdjuntos(issueId, files) {
+  const auth = Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString("base64");
+
+  for (const file of files) {
+    const res = await fetch(`${JIRA_URL}/rest/api/3/issue/${issueId}/attachments`, {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${auth}`,
+        "X-Atlassian-Token": "no-check",
+      },
+      body: file, // ⚠️ aquí hay que pasar el stream real del archivo
+    });
+
+    if (!res.ok) {
+      console.error("Error subiendo adjunto:", await res.text());
+    }
+  }
+}
+
+// --- Slash Command (/jira-bug) ---
 app.post("/slack/jira-bug", async (req, res) => {
   const prompt = req.body.text;
 
   try {
     const ticket = await generarTicket(prompt);
     const jiraResponse = await crearTicket(ticket);
+
     res.send(`✅ Ticket creado en Jira: ${jiraResponse.key}`);
   } catch (err) {
     console.error("Error al crear ticket en Jira:", err.message);
@@ -141,51 +186,42 @@ app.post("/slack/jira-bug", async (req, res) => {
   }
 });
 
-// --- Endpoint para Events API (menciones) ---
+// --- Event Subscriptions (para @jirabot) ---
 app.post("/slack/events", async (req, res) => {
-  const { type, challenge, event } = req.body;
+  const body = req.body;
 
-  // 🔹 Necesario para la verificación inicial de Slack
-  if (type === "url_verification") {
-    return res.send({ challenge });
+  if (body.type === "url_verification") {
+    return res.send({ challenge: body.challenge });
   }
 
-  // 🔹 Siempre respondemos 200 para que Slack no reintente
-  res.status(200).send();
+  if (body.event) {
+    const event = body.event;
 
-  // 🚨 Evitar loops: ignorar mensajes del bot
-  if (event?.bot_id || event?.subtype === "bot_message") {
-    return;
-  }
+    if (event.user === SLACK_BOT_USER_ID) {
+      return res.status(200).send();
+    }
 
-  // 🚨 Solo responder si es una mención al bot, no si vino de slash command
-if (
-  !event?.text ||
-  !event.text.includes("jira-bug") ||
-  !event.text.includes(`<@${process.env.SLACK_BOT_USER_ID}>`)
-) {
-  return;
-}
+    if (event.type === "app_mention" && event.text) {
+      try {
+        const prompt = event.text.replace(/<@[^>]+>/, "").trim();
+        const ticket = await generarTicket(prompt);
+        const jiraResponse = await crearTicket(ticket);
 
-  try {
-    const prompt = event.text;
-    const ticket = await generarTicket(prompt);
-    const jiraResponse = await crearTicket(ticket);
+        // si vienen archivos, adjuntarlos
+        if (event.files && event.files.length > 0) {
+          await subirAdjuntos(jiraResponse.id, event.files);
+        }
 
-    // Responder en Slack (sin loop porque filtramos bot_id arriba)
-    await fetch("https://slack.com/api/chat.postMessage", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${process.env.SLACK_BOT_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        channel: event.channel,
-        text: `✅ Ticket creado en Jira: ${jiraResponse.key}`,
-      }),
-    });
-  } catch (err) {
-    console.error("Error procesando evento Slack:", err);
+        res.send(`✅ Ticket creado en Jira: ${jiraResponse.key}`);
+      } catch (err) {
+        console.error("Error procesando evento de Slack:", err.message);
+        res.status(200).send("❌ Error: " + err.message);
+      }
+    } else {
+      res.status(200).send();
+    }
+  } else {
+    res.status(200).send();
   }
 });
 
