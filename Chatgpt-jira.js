@@ -5,10 +5,8 @@ import OpenAI from "openai";
 import fetch from "node-fetch";
 
 const app = express();
-
-// Necesario para Slack Events (JSON) y slash commands (urlencoded)
-app.use(express.json());
 app.use(bodyParser.urlencoded({ extended: true }));
+app.use(bodyParser.json()); // 👈 necesario para Slack Events
 
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
@@ -23,6 +21,7 @@ function yaEstaFormateado(texto) {
   return patrones.some(p => p.test(texto));
 }
 
+// Parsear la descripción a formato Atlassian (ADF)
 function parsearDescripcionADF(texto) {
   const lineas = texto.split("\n").map(l => l.trim()).filter(Boolean);
 
@@ -129,31 +128,7 @@ async function crearTicket(ticket) {
   return res.json();
 }
 
-// --- Slack Events (para validar URL y escuchar mensajes @bot) ---
-app.post("/slack/events", (req, res) => {
-  if (req.body.type === "url_verification") {
-    // 👈 Slack valida la URL
-    return res.json({ challenge: req.body.challenge });
-  }
-
-  // Confirmar recepción del evento
-  res.sendStatus(200);
-
-  const event = req.body.event;
-  if (event && event.type === "message" && event.text.includes("<@")) {
-    (async () => {
-      try {
-        const ticket = await generarTicket(event.text);
-        const jiraResponse = await crearTicket(ticket);
-        console.log(`Ticket creado vía @bot: ${jiraResponse.key}`);
-      } catch (err) {
-        console.error("Error procesando mensaje con @:", err.message);
-      }
-    })();
-  }
-});
-
-// --- Slack Slash Command (/jira-bug) ---
+// --- Slash Command ---
 app.post("/slack/jira-bug", async (req, res) => {
   const prompt = req.body.text;
 
@@ -168,7 +143,33 @@ app.post("/slack/jira-bug", async (req, res) => {
   }
 });
 
-// --- Servidor ---
+// --- Slack Events ---
+app.post("/slack/events", async (req, res) => {
+  const { type, challenge, event } = req.body;
+
+  // Requerido por Slack para validar el endpoint
+  if (type === "url_verification") {
+    return res.send({ challenge });
+  }
+
+  // Confirmar recepción rápido
+  res.sendStatus(200);
+
+  try {
+    if (event && event.type === "app_mention") {
+      const prompt = event.text.replace(/<@[^>]+>/, "").trim();
+
+      const ticket = await generarTicket(prompt);
+      const jiraResponse = await crearTicket(ticket);
+
+      console.log(`✅ Ticket creado desde @mention: ${jiraResponse.key}`);
+    }
+  } catch (err) {
+    console.error("Error en /slack/events:", err.message);
+  }
+});
+
+// --- Levantar servidor ---
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`Servidor escuchando en puerto ${PORT}`);
