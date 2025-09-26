@@ -115,7 +115,8 @@ Terminología consistente con las convenciones de Jira.
 ⚠️ Devuelve ÚNICAMENTE un JSON válido con este formato:
 {"summary":"...","description":"...","issuetype":"Bug"}
 
-Texto: "${prompt}"`,
+Texto a transformar: "${prompt}"
+`
     }],
     response_format: { type: "json_object" },
   });
